@@ -646,14 +646,15 @@ def main() -> None:
                 self._send(404, {"detail": "Not found"})
 
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(min(length, 4096)) if length > 0 else b""
                 if not self._check_auth():
                     return
-                length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 4096:
                     self._send(413, {"detail": "Payload too large"})
                     return
                 try:
-                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                    data = json.loads(raw_body.decode("utf-8"))
                 except Exception:
                     self._send(400, {"detail": "Invalid JSON"})
                     return

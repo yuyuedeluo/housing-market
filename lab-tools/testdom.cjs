@@ -36,8 +36,15 @@ async function main(){
  doc.querySelector('input[type=checkbox]').click();await sleep(50);await click('送出問題');await wait(()=>has('回應逾時'),'timeout')
  await click('查原任務並重試');assert(has('來源 2'));assert(has('匯出 CSV'))
  await click('新查詢');await click('預測拒答');await click('送出問題');await wait(()=>has('超出範圍'),'reject')
+ await click('新查詢')
+ const ta=doc.querySelector('textarea')
+ const setter=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set
+ setter.call(ta,'台北市跟高雄市近五年房價怎麼變？')
+ ta.dispatchEvent(new window.Event('input',{bubbles:true}))
+ await sleep(80);await click('送出問題');await wait(()=>has('本次已拆解為 2 筆子查詢'),'multi')
+ assert(has('台北市'));assert(has('高雄市'))
  if(errors.length)throw Error(errors.join(';'))
- console.log('PASS offline bundled HTML DOM interaction on SQLite-WASM, reload, trace, sources, denied tool, review, timeout, retry and rejection')
+ console.log('PASS offline bundled HTML DOM interaction on SQLite-WASM, reload, trace, sources, denied tool, review, timeout, retry, rejection and multi-query')
  window.close()
 }
 main().catch(e=>{console.error(e.stack?.slice(0,600),doc?.getElementById('root').textContent.slice(0,500));window?.close();process.exitCode=1})

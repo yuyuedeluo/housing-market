@@ -28,9 +28,13 @@ const modeLabel=advisor?advisor.label:'規則式 Agent'
 const base=fileURLToPath(new URL('./',import.meta.url))
 process.chdir(base+'/site')
 const data=database(base+'/members.sqlite')
-const html=readFileSync(base+'/index.html','utf8')
+const rawHtml=readFileSync(base+'/index.html','utf8')
+const html=rawHtml
+ .replace('<script>','<script>window.__REALTY_SERVER__=true;</script><script>')
+ .replace('<title>房市智詢 · 跨組互動展示</title>','<title>房市智詢 · 本機版</title>')
+ .replaceAll('雲端 D1','本機 SQLite')
  .replaceAll('規則式 Agent',modeLabel)
- .replace('.A2A{color:#345f9a;background:#eaf1fc}','.A2A{color:#345f9a;background:#eaf1fc}.LLM{color:#6a3ea1;background:#f3ecff}')
+ .replace(rawHtml.includes('.LLM{')?'__NOOP__':'.A2A{color:#345f9a;background:#eaf1fc}','.A2A{color:#345f9a;background:#eaf1fc}.LLM{color:#6a3ea1;background:#f3ecff}')
 const port=Number(process.env.PORT||8313),host='127.0.0.1'
 const server=createServer(async(req,res)=>{
  const out=(x,status=200)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(x))}

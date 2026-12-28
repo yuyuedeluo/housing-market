@@ -206,6 +206,9 @@ async def run_suite():
                 first_line = app_proc.stdout.readline().decode("utf-8", errors="replace")
                 assert str(app_port) in first_line, first_line
                 async with AsyncClient(base_url=f"http://127.0.0.1:{app_port}", trust_env=False, timeout=10) as client:
+                    # Dual-mode index.html served via start.mjs must inject server flag
+                    home = await client.get("/")
+                    assert home.status_code == 200 and "window.__REALTY_SERVER__=true" in home.text and "本機 SQLite" in home.text
                     # Health & status (must not leak token)
                     st = await client.get("/api/llm-status")
                     assert st.status_code == 200

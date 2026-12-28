@@ -176,6 +176,6 @@ export default function Home(){
  {m.plan==='research'?<State value="approved"/>:current?.status==='pending'?<div className="spread"><State value="pending"/><button className="link" onClick={()=>go(3)}>前往員工工作台</button></div>:<><button disabled={busy} className="primary" onClick={()=>send('apply',{task:''},()=>open(''))}>{current?.status==='declined'?'補件並重新申請':'申請研究會員'}</button></>}
  {error&&<p role="alert">{error}</p>}</Modal>}
  {modal==='guide'&&<Modal label="操作說明" onClose={()=>open('')}><ol className="guide"><li><b>同一筆任務補地區</b><p>送出預設問題，在待補地區時重新整理。選台北市，核對任務編號與額度，再點來源。</p></li><li><b>查看跨組與逾時紀錄</b><p>在任務追蹤展開 JSON。新查詢勾選模擬逾時，再重試或取消，觀察預留額度。</p></li><li><b>測試 Agent 權限</b><p>進入 Agent 與 MCP，先執行 S4 的用量工具，再測試越權。</p></li><li><b>人工審核</b><p>從右上角會員資料申請研究會員，再進入員工工作台核准或退回。</p></li></ol>
- <p className="note">示範涵蓋六都、2021–2025 年，問題由規則分類。指數與政策均為虛構，請勿輸入真實個資。第 11 組尚未正式連線。</p><button className="primary" onClick={()=>open('')}>知道了</button></Modal>}
+ <p className="note">示範涵蓋六都、2021–2025 年，問題由規則分類，支援一句多題合規自動拆解。指數與政策均為虛構，請勿輸入真實個資。第 11 組尚未正式連線。</p><div className="actions"><button className="primary" onClick={()=>open('')}>知道了</button>{local&&<button className="quiet" onClick={()=>{try{localStorage.clear();sessionStorage.clear()}catch{}location.reload()}}>清除本機紀錄</button>}</div></Modal>}
  </>
 }

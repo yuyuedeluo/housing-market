@@ -1,0 +1,15 @@
+node_modules/
+site/node_modules/
+lab-tools/node_modules/
+members.sqlite
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+site/.vinext/
+site/.wrangler/
+site/.sites-runtime/
+site/dist/
+__pycache__/
+*.pyc

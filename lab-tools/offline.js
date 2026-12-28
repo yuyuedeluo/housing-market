@@ -8,6 +8,10 @@ const encode=b=>{let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(
 const cacheKey='realty13-20261228-v1'
 let cache
 async function boot(){
+ if(window.__REALTY_SERVER__){
+  createRoot(document.getElementById('root')).render(React.createElement(Home))
+  return
+ }
  const SQL=await init({wasmBinary:bytes(WASM)})
  let storage=true
  function getDb(){
