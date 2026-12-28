@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:workers'
 import {run,LabError} from '../../../server/lab'
+import {createLLMClient} from '../../../server/llm'
 export const dynamic='force-dynamic'
 export async function POST(req:Request){
  const send=(object:unknown,status=200)=>Response.json(object,{status,headers:{'Cache-Control':'no-store'}})
@@ -10,7 +11,11 @@ export async function POST(req:Request){
   const input=JSON.parse(text)
   if(!input||Array.isArray(input)||typeof input!=='object')return send({error:'格式不符'},400)
   const st=req.headers.get('x-staff-session')||''
-  return send(await run(env.DB!,input,st))
+  let llm
+  if(env.S1_LLM_URL){
+   try{llm=createLLMClient({url:env.S1_LLM_URL,token:env.S1_LLM_TOKEN,timeoutMs:env.S1_LLM_TIMEOUT_MS?Number(env.S1_LLM_TIMEOUT_MS):10000})}catch(e){console.error('invalid S1_LLM_URL',e instanceof Error?e.message.slice(0,100):'unknown')}
+  }
+  return send(await run(env.DB!,input,st,undefined,llm))
  }catch(e){
   if(e instanceof LabError)return send({error:e.message},409)
   if(e instanceof SyntaxError)return send({error:'訊息格式錯誤'},400)

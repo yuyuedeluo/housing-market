@@ -65,6 +65,32 @@ node start.mjs --s1
 
 以 Python 3 執行 train_s1.py 可重建權重。也可在 Colab 開啟 S1_Colab.ipynb，依序執行後下載權重到本機目錄。無須提供金鑰或公開網路服務。筆記本的訓練程式已於本機測試，未進入 Google 帳戶執行。
 
+### 選配 S1 雲端生成式 LLM（Colab + Qwen 2.5 3B Instruct + FastAPI）
+
+本專案已內建生成式小模型雲端串接（`S1_LLM_Colab.ipynb`、`s1_llm_server.py`、`site/server/llm.ts`），將小型生成式模型接於 S1 使用者窗口進行自然語言結構化理解（`intent`、`region`、`period`、`metric`、`missing_fields`），並保留三層降級與確定性安全邊界。
+
+1. **啟動雲端推論服務（Google Colab T4 GPU）**：
+   - 上傳並開啟 `S1_LLM_Colab.ipynb`，執行階段選取 **T4 GPU**，依序執行即可載入 `Qwen/Qwen2.5-3B-Instruct`（4-bit 量化）、啟動 FastAPI 並透過 Cloudflare Quick Tunnel 取得公開 HTTPS 網址與隨機 Bearer Token。
+   - 若僅需本機免 GPU 驗證串接流程，可先執行模擬服務：`S1_LLM_TOKEN=demo python s1_llm_server.py --mock --port 8000`。
+2. **本機後端串接啟動**：
+   ```powershell
+   # Windows PowerShell
+   $env:S1_LLM_URL="https://xxxx.trycloudflare.com"
+   $env:S1_LLM_TOKEN="realty-xxxx"
+   node start.mjs --s1-llm
+   ```
+   ```sh
+   # macOS / Linux（可併用 --s1 啟用「雲端 LLM → 本地小模型 → 規則」三層降級）
+   S1_LLM_URL="https://xxxx.trycloudflare.com" S1_LLM_TOKEN="realty-xxxx" node start.mjs --s1-llm --s1
+   ```
+3. **雲端版（Cloudflare Worker）串接**：
+   - 於 Worker 環境變數設定 `S1_LLM_URL`、`S1_LLM_TOKEN` 與選填 `S1_LLM_TIMEOUT_MS`（預設 `10000`），`app/api/lab/route.ts` 即會自動啟用。
+4. **安全與降級保證**：
+   - 送出至 Colab 前會先於第 13 組後端完成確定性敏感詞初篩與常見個資遮罩（電話、證號、信箱、稱呼）；已命中敏感詞的提問不會外送至 Colab。
+   - 模型僅作理解與建議，不持有資料庫憑證，無法改額度、核准方案或寫入知識庫，亦無法放寬預測拒答與非支援指標限制。
+   - Colab 斷線、逾時或格式異常時會自動退回本地小模型或確定性規則模式，並於「任務追蹤 → 通訊與稽核」記錄 `LLM` 事件（含結構化 JSON 與降級原因）。
+   - 本機可查看 `GET http://127.0.0.1:8313/api/llm-status` 確認連線健康狀態（不含 Token），或執行 `python verify_llm.py` 跑完整端對端整合測試。
+
 ### MCP 客戶端
 
 本機端點為 http://127.0.0.1:8313/mcp 。觀察者可使用 tools/list、tools/call，無法切換為 S1 到 S5 或員工。伺服器內部的 S1 至 S5 透過同一工具分派器進行 JSON-RPC 呼叫，不需要啟動五個獨立服務。MCP 用戶端可將 task_id 更換為頁面實際編號後讀取狀態。

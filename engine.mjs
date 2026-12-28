@@ -108,6 +108,246 @@ async function transport(actor, name, args, context) {
   return { request, response, elapsed_ms: Math.round((performance.now() - start) * 100) / 100 };
 }
 
+// server/llm.ts
+var INTENT_FROM_LLM = {
+  price_trend: "trend",
+  trend: "trend",
+  policy_analysis: "policy",
+  policy: "policy",
+  price_forecast: "forecast",
+  forecast: "forecast",
+  multi_step: "complex",
+  complex: "complex",
+  other_period: "period",
+  period: "period",
+  out_of_scope: "unsupported",
+  unsupported: "unsupported"
+};
+var INTENT_TO_LLM = {
+  trend: "price_trend",
+  policy: "policy_analysis",
+  forecast: "price_forecast",
+  complex: "multi_step",
+  period: "other_period",
+  unsupported: "out_of_scope"
+};
+var HARD_UNSUPPORTED_METRICS = /單價|成交量|租金|每坪|房貸/;
+function redactForLLM(text) {
+  return String(text || "").replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]").replace(/\b09\d{2}[-\s]?\d{3}[-\s]?\d{3}\b/g, "[REDACTED_PHONE]").replace(/\b0\d[-\s]?\d{3,4}[-\s]?\d{4}\b/g, "[REDACTED_PHONE]").replace(/\b[A-Za-z][12]\d{8}\b/g, "[REDACTED_ID]").replace(/(我是|我叫|本人是)\s*[\u4e00-\u9fff]{2,4}/g, "$1[REDACTED_USER]").trim();
+}
+function normalizeRegion(value) {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/臺/g, "\u53F0").trim();
+  if (!cleaned) return null;
+  for (const r of regions) {
+    if (cleaned === r || cleaned.includes(r.slice(0, -1))) return r;
+  }
+  return null;
+}
+function validateLLMUrl(rawUrl) {
+  const endpoint = new URL(String(rawUrl || "").trim());
+  const isLoopback = endpoint.hostname === "127.0.0.1" || endpoint.hostname === "localhost";
+  const protocolOk = endpoint.protocol === "https:" || endpoint.protocol === "http:" && isLoopback;
+  if (!protocolOk || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("Invalid LLM endpoint URL (require https:// or local loopback http://127.0.0.1)");
+  }
+  return endpoint;
+}
+function endpointPath(base, suffix) {
+  return base.toString().replace(/\/+$/, "") + suffix;
+}
+function mergeRuleAndLLM(rawQuestion, ruleSpec, payload, elapsedMs) {
+  if (ruleSpec.sensitive) {
+    return {
+      ...ruleSpec,
+      mode: "rule",
+      model: "deterministic-guard",
+      elapsed_ms: 0
+    };
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const rawIntent = typeof payload.intent === "string" ? payload.intent.trim() : "";
+  let llmIntent = INTENT_FROM_LLM[rawIntent];
+  if (!llmIntent) return null;
+  let llmArea = normalizeRegion(payload.region);
+  if (typeof payload.region === "string" && payload.region.trim() && !llmArea) {
+    if (llmIntent === "trend" || llmIntent === "policy") llmIntent = "unsupported";
+  }
+  const periodRaw = typeof payload.period === "string" ? payload.period.trim().slice(0, 24) : null;
+  const metricRaw = typeof payload.metric === "string" ? payload.metric.trim().slice(0, 24) : null;
+  if (periodRaw === "other" && (llmIntent === "trend" || llmIntent === "policy")) llmIntent = "period";
+  if (metricRaw === "other" && (llmIntent === "trend" || llmIntent === "policy")) llmIntent = "unsupported";
+  const normalizedQ = rawQuestion.replace(/臺/g, "\u53F0").replace(/\s/g, "");
+  const sensitive = payload.sensitive === true;
+  let finalIntent = llmIntent;
+  if (ruleSpec.intent === "forecast" || ruleSpec.intent === "complex" || ruleSpec.intent === "period") {
+    finalIntent = ruleSpec.intent;
+  } else if (ruleSpec.intent === "unsupported" && HARD_UNSUPPORTED_METRICS.test(normalizedQ)) {
+    finalIntent = "unsupported";
+  } else if (ruleSpec.intent === "policy" && llmIntent === "trend") {
+    finalIntent = "policy";
+  }
+  const finalArea = ruleSpec.area ?? llmArea;
+  const needsRegion = !sensitive && (finalIntent === "trend" || finalIntent === "policy") && !finalArea;
+  const followup = needsRegion && typeof payload.followup_question === "string" && payload.followup_question.trim() ? redactForLLM(payload.followup_question).slice(0, 80) : null;
+  const reason = typeof payload.reason === "string" && payload.reason.trim() ? redactForLLM(payload.reason).slice(0, 120) : null;
+  const structured = {
+    intent: INTENT_TO_LLM[finalIntent],
+    region: finalArea,
+    period: finalIntent === "trend" || finalIntent === "policy" ? periodRaw || "\u8FD1\u4E94\u5E74" : periodRaw,
+    metric: finalIntent === "trend" || finalIntent === "policy" ? METRIC : metricRaw,
+    missing_fields: needsRegion ? ["region"] : [],
+    sensitive,
+    followup_question: followup,
+    reason
+  };
+  const model = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim().slice(0, 80) : "colab-qwen2.5-3b";
+  return {
+    area: finalArea,
+    intent: finalIntent,
+    sensitive,
+    mode: "llm",
+    model,
+    elapsed_ms: elapsedMs,
+    structured,
+    followup_question: followup
+  };
+}
+function createLocalS1Advisor(suggest) {
+  return {
+    label: "S1 \u5C0F\u6A21\u578B\uFF0B\u898F\u5247",
+    async analyze(rawQuestion, ruleSpec) {
+      const started = performance.now();
+      let intent = ruleSpec.intent;
+      let verdict = "skipped";
+      if (!ruleSpec.sensitive && ruleSpec.intent === "trend" && rawQuestion.length <= 210) {
+        verdict = suggest(rawQuestion);
+        if (verdict === "policy") intent = "policy";
+      }
+      const elapsed = Math.round((performance.now() - started) * 100) / 100;
+      return {
+        area: ruleSpec.area,
+        intent,
+        sensitive: ruleSpec.sensitive,
+        mode: "local_nb",
+        model: "char-nb-v1",
+        elapsed_ms: elapsed,
+        structured: {
+          intent: INTENT_TO_LLM[intent],
+          region: ruleSpec.area,
+          period: intent === "trend" || intent === "policy" ? PERIOD : null,
+          metric: intent === "trend" || intent === "policy" ? METRIC : null,
+          missing_fields: !ruleSpec.sensitive && (intent === "trend" || intent === "policy") && !ruleSpec.area ? ["region"] : [],
+          sensitive: ruleSpec.sensitive,
+          followup_question: null,
+          reason: verdict === "policy" ? "\u5B57\u5143\u6A38\u7D20\u8C9D\u6C0F\u5206\u985E\u5EFA\u8B70\u8F49\u70BA\u653F\u7B56\u67E5\u8A62" : "\u7DAD\u6301\u78BA\u5B9A\u6027\u898F\u5247\u7D50\u679C"
+        }
+      };
+    }
+  };
+}
+function createLLMClient(options) {
+  const baseUrl = validateLLMUrl(options.url);
+  const token = (options.token || "").trim();
+  const timeoutMs = Math.max(1e3, Math.min(3e4, Number(options.timeoutMs || 1e4)));
+  const send = options.fetchImpl || fetch;
+  const fallback = options.fallback || null;
+  const headers = () => ({
+    "Content-Type": "application/json",
+    ...token ? { Authorization: "Bearer " + token } : {}
+  });
+  async function health(probeTimeoutMs = 3500) {
+    try {
+      const res = await send(endpointPath(baseUrl, "/health"), {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(probeTimeoutMs)
+      });
+      if (!res.ok) return { ok: false, reason: "HTTP_" + res.status };
+      const text = await res.text();
+      if (text.length > 4096) return { ok: false, reason: "RESPONSE_TOO_LARGE" };
+      return { ok: true, ...JSON.parse(text) };
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.name + ": " + e.message.slice(0, 100) : "UNREACHABLE" };
+    }
+  }
+  async function assist(actor, context) {
+    try {
+      const res = await send(endpointPath(baseUrl, "/v1/agent/assist"), {
+        method: "POST",
+        redirect: "error",
+        headers: headers(),
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({ actor, context })
+      });
+      if (!res.ok) return { ok: false, reason: "HTTP_" + res.status };
+      const text = await res.text();
+      if (text.length > 8192) return { ok: false, reason: "RESPONSE_TOO_LARGE" };
+      return { ok: true, data: JSON.parse(text) };
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.name + ": " + e.message.slice(0, 100) : "UNREACHABLE" };
+    }
+  }
+  return {
+    label: fallback ? "S1 \u96F2\u7AEF LLM\uFF0B\u672C\u5730\u5C0F\u6A21\u578B\uFF0B\u898F\u5247" : "S1 \u96F2\u7AEF LLM\uFF08Qwen 2.5 3B\uFF09\uFF0B\u898F\u5247",
+    endpoint: baseUrl.origin,
+    health,
+    assist,
+    async analyze(rawQuestion, ruleSpec) {
+      if (ruleSpec.sensitive) {
+        return {
+          ...ruleSpec,
+          mode: "rule",
+          model: "deterministic-guard",
+          elapsed_ms: 0
+        };
+      }
+      const started = performance.now();
+      let fallbackReason = "";
+      try {
+        const redacted = redactForLLM(rawQuestion);
+        const res = await send(endpointPath(baseUrl, "/v1/s1/parse"), {
+          method: "POST",
+          redirect: "error",
+          headers: headers(),
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({ question: redacted })
+        });
+        if (!res.ok) {
+          fallbackReason = "LLM_HTTP_" + res.status;
+        } else {
+          const text = await res.text();
+          if (text.length > 8192) {
+            fallbackReason = "LLM_RESPONSE_TOO_LARGE";
+          } else {
+            const parsed = JSON.parse(text);
+            const elapsed2 = Math.round((performance.now() - started) * 100) / 100;
+            const merged = mergeRuleAndLLM(rawQuestion, ruleSpec, parsed, elapsed2);
+            if (merged) return merged;
+            fallbackReason = "LLM_INVALID_SCHEMA";
+          }
+        }
+      } catch (e) {
+        fallbackReason = e instanceof Error ? e.name : "LLM_UNREACHABLE";
+      }
+      const elapsed = Math.round((performance.now() - started) * 100) / 100;
+      if (fallback) {
+        const fb = await fallback.analyze(rawQuestion, ruleSpec);
+        return { ...fb, elapsed_ms: elapsed, fallback_reason: fallbackReason };
+      }
+      return {
+        area: ruleSpec.area,
+        intent: ruleSpec.intent,
+        sensitive: ruleSpec.sensitive,
+        mode: "rule_fallback",
+        model: "deterministic-rule",
+        elapsed_ms: elapsed,
+        fallback_reason: fallbackReason
+      };
+    }
+  };
+}
+
 // server/lab.ts
 var WAIT = "TASK_STATE_INPUT_REQUIRED";
 var TIME = "TIMED_OUT";
@@ -127,7 +367,7 @@ var profileSQL = `SELECT m.*,p.title,p.quota,p.exportable,
 var byId = `SELECT t.*,q.status AS balance FROM tasks t LEFT JOIN quota_ledger q ON t.task_id=q.task_id`;
 var plans = [["free", "\u514D\u8CBB\u6703\u54E1", 10, 0], ["plus", "\u6536\u8CBB\u6703\u54E1", 30, 1], ["research", "\u7814\u7A76\u6703\u54E1", 50, 1]];
 var defaults = [["M-013", "\u6797\u4E88\u5B89", "free"], ["M-021", "\u8A31\u5B50\u6674", "plus"], ["M-034", "\u5468\u5B50\u7DAD", "research"]];
-async function run(db, input, staffToken = "", partner = mock11) {
+async function run(db, input, staffToken = "", partner = mock11, llm) {
   const now = Date.now();
   const sql = (s, ...args) => args.length ? db.prepare(s).bind(...args) : db.prepare(s);
   const one = async (s, ...args) => sql(s, ...args).first();
@@ -234,7 +474,13 @@ async function run(db, input, staffToken = "", partner = mock11) {
     } else {
       const raw = String(input.question || "").trim();
       if (start) requireTrue(raw.length > 0 && raw.length <= 220, "\u8ACB\u8F38\u5165 1 \u81F3 220 \u5B57\u7684\u554F\u984C");
-      const spec = parse(raw);
+      const baseSpec = parse(raw);
+      let spec = baseSpec;
+      let s1Meta = null;
+      if (start && llm && !baseSpec.sensitive) {
+        s1Meta = await llm.analyze(raw, baseSpec);
+        spec = { area: s1Meta.area, intent: s1Meta.intent, sensitive: s1Meta.sensitive };
+      }
       const intent = start ? spec.intent : task.kind;
       let area = start ? spec.area : task.area;
       if (action === "resume") {
@@ -252,6 +498,9 @@ async function run(db, input, staffToken = "", partner = mock11) {
       let state = "", report = null;
       if (start) {
         await call("S1", "get_preferences", {}, "\u8B80\u53D6\u6703\u54E1\u504F\u597D");
+        if (s1Meta) {
+          log("LLM", "S1", s1Meta.mode === "llm" ? "S1 \u96F2\u7AEF LLM \u8A9E\u610F\u89E3\u6790" : s1Meta.mode === "local_nb" ? "S1 \u672C\u5730\u5C0F\u6A21\u578B\u5206\u985E" : "S1 \u96F2\u7AEF\u4E0D\u53EF\u7528\uFF0C\u9000\u56DE\u898F\u5247\u6A21\u5F0F", { mode: s1Meta.mode, model: s1Meta.model, elapsed_ms: s1Meta.elapsed_ms, structured: s1Meta.structured ?? null, resolved: { area: spec.area, intent: spec.intent, sensitive: spec.sensitive }, ...s1Meta.fallback_reason ? { fallback_reason: s1Meta.fallback_reason } : {} });
+        }
         const scan = await call("S2", "check_sensitive_data", { sensitive: spec.sensitive }, "\u6AA2\u67E5\u654F\u611F\u8CC7\u6599");
         if (scan.flagged) {
           state = "BLOCKED";
@@ -315,7 +564,10 @@ async function run(db, input, staffToken = "", partner = mock11) {
             state = report.state;
             requireTrue([WAIT, DONE, NO, CANCELED].includes(state), "\u4E0D\u652F\u63F4\u7684\u4EFB\u52D9\u72C0\u614B");
             if (state !== DONE) log("A2A", "\u7B2C 11 \u7D44", state === WAIT ? "\u9000\u56DE\u8FFD\u554F\u5730\u5340" : state === NO ? "\u8D85\u51FA\u7BC4\u570D\uFF0C\u672A\u6D3E\u9001\u4E0B\u6E38" : "\u78BA\u8A8D\u53D6\u6D88", { response: report });
-            if (state === WAIT) log("status", "S1", "\u5132\u5B58\u9032\u5EA6\uFF0C\u7B49\u5F85\u6703\u54E1\u88DC\u4EF6", { state, missing: ["area"] });
+            if (state === WAIT) {
+              if (s1Meta?.followup_question) report = { ...report, followup_question: s1Meta.followup_question };
+              log("status", "S1", "\u5132\u5B58\u9032\u5EA6\uFF0C\u7B49\u5F85\u6703\u54E1\u88DC\u4EF6", { state, missing: ["area"] });
+            }
             if (state === DONE) {
               if (report.rechecks) log("status", "\u7B2C 11 \u7D44", "Agent 5 \u9000\u56DE\u7F3A\u6F0F\u4F86\u6E90\uFF0C\u91CD\u67E5\u4E00\u6B21", { rechecks: 1 });
               const verified = await call("S2", "verify_citations", { claims: report.claims.map((c) => c.source_id), sources: report.citations.filter((s) => s.record_ref).map((s) => s.source_id) }, "\u9010\u53E5\u6838\u5C0D\u56DE\u50B3\u4F86\u6E90");
@@ -360,7 +612,12 @@ async function run(db, input, staffToken = "", partner = mock11) {
 }
 export {
   LabError,
+  createLLMClient,
+  createLocalS1Advisor,
+  mergeRuleAndLLM,
   parse,
+  redactForLLM,
   rpc,
-  run
+  run,
+  validateLLMUrl
 };

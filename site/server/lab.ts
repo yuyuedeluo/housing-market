@@ -1,5 +1,6 @@
 import { mock11,parse,regions,PERIOD,METRIC,type Partner,type Packet } from './partner'
 import { type Actor, rules,transport } from './mcp'
+import { type S1Advisor, type S1Decision } from './llm'
 type Input=Record<string,any>
 export type Connection={prepare:(sql:string)=>any,batch:(statements:any[])=>Promise<any[]>}
 export const WAIT='TASK_STATE_INPUT_REQUIRED', TIME='TIMED_OUT', DONE='TASK_STATE_COMPLETED', CANCELED='TASK_STATE_CANCELED', NO='TASK_STATE_REJECTED'
@@ -13,7 +14,7 @@ const profileSQL=`SELECT m.*,p.title,p.quota,p.exportable,
 const byId=`SELECT t.*,q.status AS balance FROM tasks t LEFT JOIN quota_ledger q ON t.task_id=q.task_id`
 const plans=[['free','免費會員',10,0],['plus','收費會員',30,1],['research','研究會員',50,1]]
 const defaults=[['M-013','林予安','free'],['M-021','許子晴','plus'],['M-034','周子維','research']]
-export async function run(db:Connection,input:Input,staffToken='',partner:Partner=mock11):Promise<any>{
+export async function run(db:Connection,input:Input,staffToken='',partner:Partner=mock11,llm?:S1Advisor):Promise<any>{
  const now=Date.now()
  const sql=(s:string,...args:any[])=>args.length?db.prepare(s).bind(...args):db.prepare(s)
  const one=async(s:string,...args:any[])=>sql(s,...args).first()
@@ -103,7 +104,13 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
    }else{
     const raw=String(input.question||'').trim()
     if(start)requireTrue(raw.length>0&&raw.length<=220,'請輸入 1 至 220 字的問題')
-    const spec=parse(raw)
+    const baseSpec=parse(raw)
+    let spec=baseSpec
+    let s1Meta:S1Decision|null=null
+    if(start&&llm&&!baseSpec.sensitive){
+     s1Meta=await llm.analyze(raw,baseSpec)
+     spec={area:s1Meta.area,intent:s1Meta.intent,sensitive:s1Meta.sensitive}
+    }
     const intent=start?spec.intent:task.kind
     let area=start?spec.area:task.area
     if(action==='resume'){
@@ -120,6 +127,9 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
     let state='',report:any=null
     if(start){
       await call('S1','get_preferences',{},'讀取會員偏好')
+      if(s1Meta){
+        log('LLM','S1',s1Meta.mode==='llm'?'S1 雲端 LLM 語意解析':s1Meta.mode==='local_nb'?'S1 本地小模型分類':'S1 雲端不可用，退回規則模式',{mode:s1Meta.mode,model:s1Meta.model,elapsed_ms:s1Meta.elapsed_ms,structured:s1Meta.structured??null,resolved:{area:spec.area,intent:spec.intent,sensitive:spec.sensitive},...(s1Meta.fallback_reason?{fallback_reason:s1Meta.fallback_reason}:{})})
+      }
       const scan=await call('S2','check_sensitive_data',{sensitive:spec.sensitive},'檢查敏感資料')
       if(scan.flagged){state='BLOCKED';report={message:'S2 標記敏感內容，後端已攔截。請改查區域統計。'}}
       else{
@@ -179,7 +189,10 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
         state=report.state
         requireTrue([WAIT,DONE,NO,CANCELED].includes(state),'不支援的任務狀態')
         if(state!==DONE)log('A2A','第 11 組',state===WAIT?'退回追問地區':state===NO?'超出範圍，未派送下游':'確認取消',{response:report})
-        if(state===WAIT)log('status','S1','儲存進度，等待會員補件',{state,missing:['area']})
+        if(state===WAIT){
+         if(s1Meta?.followup_question)report={...report,followup_question:s1Meta.followup_question}
+         log('status','S1','儲存進度，等待會員補件',{state,missing:['area']})
+        }
         if(state===DONE){
          if(report.rechecks)log('status','第 11 組','Agent 5 退回缺漏來源，重查一次',{rechecks:1})
          const verified=await call('S2','verify_citations',{claims:report.claims.map((c:any)=>c.source_id),sources:report.citations.filter((s:any)=>s.record_ref).map((s:any)=>s.source_id)},'逐句核對回傳來源')

@@ -18,20 +18,24 @@ async def test(model=False):
     r=await client.post('/api/lab',headers={'x-realty-demo':'1'},json={'action':'start','question':'近五年房價指數怎麼變？','nonce':'q5-demonstration'})
     assert r.status_code==200,r.text
     task=r.json()['active']['task_id']
-    async with streamable_http_client('http://127.0.0.1:18313/mcp',http_client=client,terminate_on_close=False) as (reader,writer,_):
+    async with streamable_http_client('http://127.0.0.1:18313/mcp',http_client=client,terminate_on_close=False) as streams:
+     reader,writer=streams[0],streams[1]
      async with ClientSession(reader,writer) as session:
       await session.initialize()
       tools=[tool.name for tool in (await session.list_tools()).tools]
       assert tools==['demo_capabilities','task_status']
       state=await session.call_tool('task_status',{'task_id':task})
-      assert state.structuredContent['state']=='TASK_STATE_INPUT_REQUIRED'
-      assert state.structuredContent['quota']=='held'
+      sc=getattr(state,'structuredContent',None) or state.structured_content
+      assert sc['state']=='TASK_STATE_INPUT_REQUIRED'
+      assert sc['quota']=='held'
       resolved=await client.post('/api/lab',headers={'x-realty-demo':'1'},json={'action':'resume','task':task,'area':'台北市'})
       assert resolved.status_code==200
       done=await session.call_tool('task_status',{'task_id':task})
-      assert done.structuredContent['state']=='TASK_STATE_COMPLETED'
-      assert done.structuredContent['quota']=='charged'
-      assert (await session.call_tool('write_knowledge',{})).isError
+      dc=getattr(done,'structuredContent',None) or done.structured_content
+      assert dc['state']=='TASK_STATE_COMPLETED'
+      assert dc['quota']=='charged'
+      denied=await session.call_tool('write_knowledge',{})
+      assert getattr(denied,'isError',None) or getattr(denied,'is_error',False)
       note=await client.post('/api/lab',headers={'x-realty-demo':'1'},json={'action':'start','question':'高雄市房價與購屋補貼的關係','nonce':'s1-verified'})
       assert note.json()['active']['kind']==('policy' if model else 'trend')
       check=await client.post('/api/lab',headers={'x-realty-demo':'1'},json={'action':'start','question':'屋主聯絡方式與政策','nonce':'acl-verified'})
