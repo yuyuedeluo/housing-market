@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "sql.js": "1.13.0",
+    "jsdom": "26.1.0"
+  }
+}
