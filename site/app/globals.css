@@ -77,6 +77,7 @@ footer{padding:23px 0 28px;font-size:.8rem;color:#607580}
 .badge,.tag{font-size:.82rem;padding:4px 9px;line-height:1.5;background:#eef2f6;color:#485f76;border-radius:7px;white-space:nowrap;font-weight:600}
 .badge.good,.tag.MCP,.rpc{background:#e7f7f2;color:#006c5e}.wait,.ledger{color:#894900;background:#fff2da}
 .bad,.warning{background:#fff0ed;color:#a33522}.A2A{color:#345f9a;background:#eaf1fc}.LLM{color:#6a3ea1;background:#f3ecff}
+.batchbar{margin:0 0 18px;padding:12px 14px;border-radius:12px;background:var(--light);border:1px solid var(--line)}.batchtabs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.batchtabs button{font-size:.86rem;min-height:36px;padding:6px 11px}.batchtabs button.pick{background:#effaf7;border-color:#59a99d;color:#055f58}
 .conversation{padding:24px 28px 30px}
 .bubble{background:#e5f4f2;color:#114e4b;padding:13px 18px;border-radius:16px 3px 16px 16px;margin:0 0 20px auto;width:fit-content;max-width:88%;overflow-wrap:anywhere}
 .agentSay{margin:18px 0}.agentSay b{font-size:.91rem;color:var(--teal)}

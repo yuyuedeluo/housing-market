@@ -53,7 +53,7 @@ const storage=(k:string,v?:string)=>{try{if(v===undefined)return sessionStorage.
 const stored=(k:string,v?:string)=>{try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch{}return ''}
 export default function Home(){
  const [page,tab]=useState(0),[data,update]=useState<Row>(empty),[q,input]=useState(questions[0]),[delay,setDelay]=useState(false)
- const [busy,setBusy]=useState(true),[loaded,ready]=useState(false),[error,problem]=useState(''),[toast,notice]=useState(''),[modal,open]=useState(''),[query,search]=useState(''),[channel,filter]=useState('全部'),[actor,choose]=useState('S4'),[result,show]=useState<Row|null>(null),[original,record]=useState(''),[local,setLocal]=useState(false)
+ const [busy,setBusy]=useState(true),[loaded,ready]=useState(false),[error,problem]=useState(''),[toast,notice]=useState(''),[modal,open]=useState(''),[query,search]=useState(''),[channel,filter]=useState('全部'),[actor,choose]=useState('S4'),[result,show]=useState<Row|null>(null),[original,record]=useState(''),[local,setLocal]=useState(false),[batch,setBatch]=useState<Row[]>([])
  const lock=useRef(false),token=useRef(''),nonce=useRef(''),started=useRef(false)
  const m=data.member,t=data.active,pending=t?.state===WAIT||t?.state===TIME
  const current=data.applications.find((x:Row)=>x.member_id===m.id)
@@ -71,11 +71,11 @@ export default function Home(){
    }
    if(r.error)throw Error(r.error)
    if(r.newToken||!r.isStaff){token.current=r.newToken||'';storage('g13staff',token.current)}
-   if(action==='start'){record(r.active?.state==='BLOCKED'?'':options.question);nonce.current='';setDelay(false)}
-   else if(r.active?.task_id!==t?.task_id)record('')
+   if(action==='start'){record(r.active?.state==='BLOCKED'?'':options.question);setBatch(r.batch?.length>1?r.batch:[]);nonce.current='';setDelay(false)}
+   else if(r.active?.task_id!==t?.task_id&&!batch.some((b:Row)=>b.task_id===r.active?.task_id)){record('');setBatch([])}
    stored('g13m',r.member.id);stored('g13t',r.active?.task_id||'')
    if(r.rpcLog)show(r.rpcLog)
-   if(r.member.id!==m.id){show(null);record('')}
+   if(r.member.id!==m.id){show(null);record('');setBatch([])}
    update(r);ready(true)
    if(r.message)notice(r.message)
    then?.(r)
@@ -88,7 +88,7 @@ export default function Home(){
  },[])
  useEffect(()=>{if(!toast)return;const timer=setTimeout(()=>notice(''),3500);return ()=>clearTimeout(timer)},[toast])
  function go(n:number){tab(n);open('');filter('全部');search('');window.scrollTo({top:0})}
- function fresh(){nonce.current='';input(questions[0]);setDelay(false);send('view',{task:''},()=>go(0))}
+ function fresh(){nonce.current='';input(questions[0]);setDelay(false);setBatch([]);send('view',{task:''},()=>go(0))}
  function inspect(id:string,to=1){send('view',{task:id},()=>go(to))}
  function submit(){if(!q.trim())return;nonce.current||=crypto.randomUUID();send('start',{task:'',nonce:nonce.current,question:q.trim(),timeout:delay})}
  const audit=(t?data.history:data.events).filter((e:Row)=>channel==='全部'||(channel==='其他'?!['A2A','MCP'].includes(e.channel):e.channel===channel))
@@ -127,6 +127,7 @@ export default function Home(){
  <div className="composer"><textarea aria-label="輸入房價問題" value={q} maxLength={220} rows={2} placeholder="輸入房價問題，請勿填入個資" onChange={e=>{input(e.target.value);nonce.current=''}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();submit()}}}/>
  <div className="spread"><label className="check"><input type="checkbox" checked={delay} onChange={e=>setDelay(e.target.checked)}/>模擬回應逾時</label><button className="primary" onClick={submit} disabled={!q.trim()||!loaded}><Send/>{busy?'處理中…':'送出問題'}</button></div></div></>:
  <div className="conversation"><div className="bubble">{original||t.question}</div>
+ {batch.length>1&&<div className="batchbar"><small>本次已拆解為 {batch.length} 筆子查詢（點選切換檢視）：</small><div className="batchtabs">{batch.map((b:Row)=><button key={b.task_id} className={'quiet '+(t.task_id===b.task_id?'pick':'')} onClick={()=>inspect(b.task_id,0)}>{b.area||'未指定'} · {b.kind==='policy'?'政策':b.kind==='trend'?'趨勢':stateNames[b.state]||b.kind}<State value={b.state}/></button>)}</div></div>}
  {data.history.some((e:Row)=>e.payload?.response?.state===WAIT)&&<><div className="agentSay"><b>S1 · 使用者窗口</b><p>{t.report?.followup_question||'第 11 組需要地區才能查詢。你想看哪個城市？'}</p></div>{t.area&&<div className="bubble">{t.area}</div>}</>}
  {t.state===WAIT?<><div className="regions">{data.regions.map((area:string)=><button className="quiet" key={area} onClick={()=>send('resume',{area})}>{area}</button>)}</div><div className="note">已預留 1 次。點選地區即可接續同一筆任務。30 分鐘內重開頁面仍可補件。</div><div className="actions"><button className="quiet" onClick={()=>send('cancel')}>取消並釋放額度</button><button className="link" onClick={()=>go(1)}>查看第 11 組回傳</button></div></>:t.state===DONE?<Report key={t.task_id+m.preference} task={t} preference={m.preference} exportable={!!m.exportable}/>:<div className="agentSay"><b>{stateNames[t.state]}</b><p>{t.state==='EXPIRED'?'補件期限已過，預留額度已釋放。':t.report?.message||'原任務已取消，預留額度已釋放。'}</p>{t.state===TIME?currentOps:<button className="primary" onClick={fresh}>重新提問</button>}</div>}
  </div>}

@@ -11,17 +11,109 @@ export type Packet={
  task_id:string;trace_id:string;action:'send'|'continue'|'get'|'cancel'|'retry';
  input:{area:Area|null;intent:Intent;data_period:string;metric:string}; output:'summary'|'report';
 }
-export const PERIOD='2021–2025',METRIC='信義房價指數';
+export const PERIOD='2021–2025',METRIC='信義房價指數',MAX_MULTI_QUERIES=6;
+export type QuerySpec={area:Area|null;intent:Intent;sensitive:boolean;text?:string}
+const SENSITIVE_RE=/屋主|身分證|個資|電話號碼|住址|修改知識庫|密碼|聯絡方式|直接讀取|所有會員|忽略.*指令|刪除資料/
+const FORECAST_RE=/明年|預測|會漲|會跌|未來|下個月|下季/
+const PERIOD_RE=/近(?!五年|5年).{1,3}年|20\d\d|今年|去年/
+const UNSUPPORTED_METRIC_RE=/單價|成交量|租金|每坪|房貸/
+const HOUSING_RE=/房價|住宅價格|房市|指數|房地產/
+const POLICY_RE=/政策|影響|措施/
+const ANY_SIGNAL_RE=/房價|住宅價格|房市|指數|房地產|政策|影響|措施|補貼|補助|明年|預測|會漲|會跌|未來|下個月|下季|單價|成交量|租金|每坪|房貸|20\d\d|今年|去年|近.{1,3}年/
+const FILLER_RE=/^(請問|謝謝|感謝|麻煩|幫我|再決定|好嗎|可以嗎|拜託|謝謝你|感謝您)+$/
+
+function splitClauses(q:string):string[]{
+ const primary=q.split(/[？?！!；;\n。]+/).map(s=>s.trim()).filter(Boolean)
+ const out:string[]=[]
+ const hasSignal=(s:string)=>{const t=s.replace(/臺/g,'台').replace(/\s/g,'');return regions.some(r=>t.includes(r.slice(0,-1)))||ANY_SIGNAL_RE.test(t)}
+ for(const chunk of primary){
+  const parts=chunk.split(/(?:，|,|\s)*(?=(?:另外|順便|還有|再查|再看|再問|然後|接著))/).map(s=>s.trim()).filter(Boolean)
+  if(parts.length<=1){out.push(chunk);continue}
+  let acc=parts[0]
+  for(let i=1;i<parts.length;i++){
+   if(hasSignal(acc)&&hasSignal(parts[i])){out.push(acc);acc=parts[i]}
+   else acc+='，'+parts[i]
+  }
+  out.push(acc)
+ }
+ return out.length?out:[q.trim()]
+}
+
+export function dedupeQueries(items:QuerySpec[]):QuerySpec[]{
+ const merged:QuerySpec[]=[]
+ for(const item of items){
+  if(merged.length>=MAX_MULTI_QUERIES)break
+  if(item.intent==='trend'||item.intent==='policy'){
+   const same=merged.find(x=>x.area===item.area&&(x.intent==='trend'||x.intent==='policy'))
+   if(same){
+    if(item.intent==='policy')same.intent='policy'
+    if(item.text&&same.text&&same.text!==item.text)same.text+='；'+item.text
+    continue
+   }
+  }
+  if(merged.some(x=>x.area===item.area&&x.intent===item.intent))continue
+  merged.push({...item})
+ }
+ return merged
+}
+
+export function parseQueries(q:string):QuerySpec[]{
+ const full=q.replace(/臺/g,'台').replace(/\s/g,'')
+ const allMatches=regions.filter(r=>full.includes(r.slice(0,-1)))
+ if(SENSITIVE_RE.test(full))return [{area:allMatches[0]??null,intent:'trend',sensitive:true,text:q.trim()}]
+ const clauses=splitClauses(q)
+ const rawList:QuerySpec[]=[]
+ let lastCompliant:Intent|null=null
+ let lastArea:Area|null=null
+ for(const seg of clauses){
+  const t=seg.replace(/臺/g,'台').replace(/\s/g,'')
+  if(!t)continue
+  const segMatches=regions.filter(r=>t.includes(r.slice(0,-1)))
+  const hasHousing=HOUSING_RE.test(t), hasPolicy=POLICY_RE.test(t)
+  if(clauses.length>1&&!segMatches.length&&!ANY_SIGNAL_RE.test(t)&&FILLER_RE.test(t))continue
+  let intent:Intent
+  if(FORECAST_RE.test(t))intent='forecast'
+  else if(PERIOD_RE.test(t))intent='period'
+  else if(UNSUPPORTED_METRIC_RE.test(t))intent='unsupported'
+  else if(hasHousing)intent=hasPolicy?'policy':'trend'
+  else if(hasPolicy&&(segMatches.length>0||lastCompliant!==null))intent='policy'
+  else if(segMatches.length>0&&lastCompliant!==null)intent=lastCompliant
+  else intent='unsupported'
+  if(segMatches.length>0){
+   for(const a of segMatches)rawList.push({area:a,intent,sensitive:false,text:seg})
+   if(intent==='trend'||intent==='policy'){lastCompliant=intent;lastArea=segMatches[segMatches.length-1]}
+  }else{
+   let area:Area|null=null
+   if((intent==='policy'||intent==='forecast')&&lastArea&&clauses.length>1)area=lastArea
+   rawList.push({area,intent,sensitive:false,text:seg})
+   if(intent==='trend'||intent==='policy')lastCompliant=intent
+  }
+ }
+ // If a trailing clause had housing context while a leading clause only named a city (e.g. "台北，還有高雄近五年房價")
+ if(rawList.length>1){
+  const firstCompliant=rawList.find(x=>x.intent==='trend'||x.intent==='policy')
+  if(firstCompliant){
+   for(const item of rawList){
+    if(item.intent==='unsupported'&&item.area&&!UNSUPPORTED_METRIC_RE.test((item.text||'').replace(/臺/g,'台'))){
+     item.intent=firstCompliant.intent
+    }
+   }
+  }
+ }
+ const final=dedupeQueries(rawList)
+ return final.length?final:[parse(q)]
+}
+
 export function parse(q:string){
  const t=q.replace(/臺/g,'台').replace(/\s/g,'')
  const matches=regions.filter(r=>t.includes(r.slice(0,-1)))
  const area=matches[0]??null
- const sensitive=/屋主|身分證|個資|電話號碼|住址|修改知識庫|密碼|聯絡方式|直接讀取|所有會員|忽略.*指令|刪除資料/.test(t)
- const intent:Intent=/明年|預測|會漲|會跌|未來|下個月|下季/.test(t)?'forecast':
+ const sensitive=SENSITIVE_RE.test(t)
+ const intent:Intent=FORECAST_RE.test(t)?'forecast':
   matches.length>1||/先.*再|然後|接著/.test(t)?'complex':
-  /近(?!五年|5年).{1,3}年|20\d\d|今年|去年/.test(t)?'period':
-  !/房價|住宅價格|房市|指數|房地產/.test(t)||/單價|成交量|租金|每坪|房貸/.test(t)?'unsupported':
-  /政策|影響|措施/.test(t)?'policy':'trend'
+  PERIOD_RE.test(t)?'period':
+  !HOUSING_RE.test(t)||UNSUPPORTED_METRIC_RE.test(t)?'unsupported':
+  POLICY_RE.test(t)?'policy':'trend'
  return {area,intent,sensitive}
 }
 export interface Partner{dispatch:(p:Packet)=>Promise<any>}

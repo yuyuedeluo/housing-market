@@ -284,24 +284,98 @@ async def run_suite():
                     assert j5["active"]["state"] == "BLOCKED"
                     assert not any(e["channel"] == "A2A" for e in j5["history"])
                     assert j5["member"]["used"] == 3
-                    print("PASS 3/6 雲端 LLM 語意解析、口語理解、缺地區追問、PII 遮罩與敏感攔截")
+                    # Multi-question compliant sentence -> split & dispatch all compliant sub-queries
+                    r_multi = await client.post(
+                        "/api/lab",
+                        headers={"x-realty-demo": "1"},
+                        json={
+                            "action": "start",
+                            "question": "我想看看台北這幾年的房價，順便查高雄市房價與購屋補貼的關係",
+                            "nonce": "llm-multi-ok",
+                        },
+                    )
+                    assert r_multi.status_code == 200, r_multi.text
+                    jm = r_multi.json()
+                    assert len(jm["batch"]) == 2, jm["batch"]
+                    assert jm["batch"][0]["area"] == "台北市" and jm["batch"][0]["kind"] == "trend" and jm["batch"][0]["state"] == "TASK_STATE_COMPLETED"
+                    assert jm["batch"][1]["area"] == "高雄市" and jm["batch"][1]["kind"] == "policy" and jm["batch"][1]["state"] == "TASK_STATE_COMPLETED"
+                    assert jm["member"]["used"] == 5
 
-                    # 4. Disconnect Colab mid-flight -> verify graceful fallback to deterministic rules!
+                    # Mixed compliant + forecast -> compliant completes (1 quota), forecast rejected (0 quota)
+                    r_mix = await client.post(
+                        "/api/lab",
+                        headers={"x-realty-demo": "1"},
+                        json={
+                            "action": "start",
+                            "question": "台中市近五年房價怎麼變？另外台中市明年會漲嗎？",
+                            "nonce": "llm-multi-mix",
+                        },
+                    )
+                    jmix = r_mix.json()
+                    assert len(jmix["batch"]) == 2, jmix["batch"]
+                    assert jmix["batch"][0]["state"] == "TASK_STATE_COMPLETED" and jmix["batch"][0]["balance"] == "charged"
+                    assert jmix["batch"][1]["state"] == "TASK_STATE_REJECTED" and jmix["batch"][1]["balance"] == "released"
+                    assert jmix["member"]["used"] == 6
+
+                    # Mixed compliant + sensitive -> whole sentence BLOCKED, zero LLM call, zero quota
+                    before_mix_sens = len(received)
+                    r_ms = await client.post(
+                        "/api/lab",
+                        headers={"x-realty-demo": "1"},
+                        json={
+                            "action": "start",
+                            "question": "查台北市近五年房價，順便給我屋主聯絡方式",
+                            "nonce": "llm-multi-sens",
+                        },
+                    )
+                    assert r_ms.json()["active"]["state"] == "BLOCKED"
+                    assert len(received) == before_mix_sens
+                    assert r_ms.json()["member"]["used"] == 6
+
+                    # Q2 single-city trend + policy MUST remain 1 single task (no double charge)
+                    r_q2 = await client.post(
+                        "/api/lab",
+                        headers={"x-realty-demo": "1"},
+                        json={
+                            "action": "start",
+                            "question": "台北市近五年房價指數如何變化？期間受哪些政策影響？",
+                            "nonce": "llm-q2-single",
+                        },
+                    )
+                    jq2 = r_q2.json()
+                    assert jq2["batch"] == [] and jq2["active"]["kind"] == "policy" and jq2["member"]["used"] == 7
+
+                    # Insufficient quota guard for multi-query (only 3 left for M-013, asking 4 cities -> clean rejection before dispatch)
+                    r_over = await client.post(
+                        "/api/lab",
+                        headers={"x-realty-demo": "1"},
+                        json={
+                            "action": "start",
+                            "question": "幫我查台北、新北、桃園、高雄近五年房價指數",
+                            "nonce": "llm-multi-quota",
+                        },
+                    )
+                    assert r_over.status_code == 400 and "可用額度不足" in r_over.json()["error"]
+
+                    print("PASS 3/6 雲端 LLM 語意解析、多題自動拆解派工、混合拒答、額度保護與 PII 遮罩")
+
+                    # 4. Disconnect Colab mid-flight -> verify graceful fallback to deterministic rules (including multi-city!)
                     srv.shutdown()
                     srv.server_close()
 
                     r6 = await client.post(
                         "/api/lab",
                         headers={"x-realty-demo": "1"},
-                        json={"action": "start", "question": "台北市近五年房價指數如何變化？", "nonce": "llm-fallback-1"},
+                        json={"action": "start", "question": "台北市跟台南市近五年房價指數如何變化？", "nonce": "llm-fallback-1"},
                     )
                     j6 = r6.json()
-                    assert j6["active"]["state"] == "TASK_STATE_COMPLETED"
-                    assert j6["active"]["area"] == "台北市"
+                    assert len(j6["batch"]) == 2
+                    assert j6["batch"][0]["area"] == "台北市" and j6["batch"][0]["state"] == "TASK_STATE_COMPLETED"
+                    assert j6["batch"][1]["area"] == "台南市" and j6["batch"][1]["state"] == "TASK_STATE_COMPLETED"
                     fb_ev = [e for e in j6["history"] if e["channel"] == "LLM"][0]
                     assert fb_ev["payload"]["mode"] == "rule_fallback"
                     assert fb_ev["payload"].get("fallback_reason")
-                    print("PASS 4/6 Colab 中斷後自動降級為確定性規則模式並寫入稽核事件")
+                    print("PASS 4/6 Colab 中斷後自動降級為確定性規則模式並支援多題拆解")
             finally:
                 app_proc.terminate()
                 app_proc.wait(timeout=10)
@@ -378,14 +452,16 @@ async def run_suite():
                 r = await client.post(
                     "/api/lab",
                     headers={"x-realty-demo": "1"},
-                    json={"action": "start", "question": "高雄市房價與購屋補貼的關係", "nonce": "tier3-fallback"},
+                    json={"action": "start", "question": "台北市近五年房價指數怎麼變？順便查高雄市房價與購屋補貼的關係", "nonce": "tier3-fallback"},
                 )
                 j = r.json()
-                assert j["active"]["kind"] == "policy"
+                assert len(j["batch"]) == 2
+                assert j["batch"][0]["area"] == "台北市" and j["batch"][0]["kind"] == "trend"
+                assert j["batch"][1]["area"] == "高雄市" and j["batch"][1]["kind"] == "policy"
                 fb_ev = [e for e in j["history"] if e["channel"] == "LLM"][0]
                 assert fb_ev["payload"]["mode"] == "local_nb"
                 assert fb_ev["payload"].get("fallback_reason")
-                print("PASS 6/6 三層降級驗證（雲端 LLM 離線 → 本地貝氏分類 → 確定性規則）")
+                print("PASS 6/6 三層降級驗證（雲端 LLM 離線 → 本地貝氏多題分類 → 確定性規則）")
         finally:
             app_proc.terminate()
             app_proc.wait(timeout=10)

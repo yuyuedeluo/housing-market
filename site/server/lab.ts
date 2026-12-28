@@ -1,4 +1,4 @@
-import { mock11,parse,regions,PERIOD,METRIC,type Partner,type Packet } from './partner'
+import { mock11,parse,parseQueries,regions,PERIOD,METRIC,type Partner,type Packet,type QuerySpec } from './partner'
 import { type Actor, rules,transport } from './mcp'
 import { type S1Advisor, type S1Decision } from './llm'
 type Input=Record<string,any>
@@ -42,7 +42,7 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
  const taskByKey=()=>one(byId+' WHERE t.member_id=? AND t.task_id=?',mid,key)
  let task=key?await taskByKey():null
  if(key&&!task)throw new LabError('任務不存在，或不屬於此會員。')
- let message='',newToken='',rpcLog:any=null
+ let message='',newToken='',rpcLog:any=null,batchResults:any[]=[]
  const records:any[]=[]
  const log=(ch:string,actor:string,title:string,payload:any={},tid:string|null=key||null,memberId=mid)=>records.push(sql('INSERT INTO events(task_id,member_id,channel,actor,title,payload,at) VALUES (?,?,?,?,?,?,?)',tid,memberId,ch,actor,title,JSON.stringify(payload),now))
  const call=async(actor:Actor,name:string,args:any={},title?:string,counts?:any)=>{
@@ -104,119 +104,147 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
    }else{
     const raw=String(input.question||'').trim()
     if(start)requireTrue(raw.length>0&&raw.length<=220,'請輸入 1 至 220 字的問題')
-    const baseSpec=parse(raw)
-    let spec=baseSpec
+    const baseSpecs:QuerySpec[]=start?parseQueries(raw):[{area:task.area,intent:task.kind,sensitive:false}]
+    let specs:QuerySpec[]=baseSpecs
     let s1Meta:S1Decision|null=null
-    if(start&&llm&&!baseSpec.sensitive){
-     s1Meta=await llm.analyze(raw,baseSpec)
-     spec={area:s1Meta.area,intent:s1Meta.intent,sensitive:s1Meta.sensitive}
+    if(start&&llm&&!baseSpecs.some(s=>s.sensitive)){
+     s1Meta=await llm.analyze(raw,baseSpecs)
+     specs=s1Meta.queries?.length?s1Meta.queries:baseSpecs
     }
-    const intent=start?spec.intent:task.kind
-    let area=start?spec.area:task.area
-    if(action==='resume'){
-      requireTrue(task.state===WAIT&&regions.includes(input.area),'請選擇一個有效的地區');area=input.area
+    const isMulti=start&&specs.length>1&&!specs.some(s=>s.sensitive)
+    if(isMulti){
+     const compliantNeed=Math.max(1,specs.filter(s=>s.intent==='trend'||s.intent==='policy').length)
+     requireTrue(member.available>=compliantNeed,'可用額度不足：本次包含 '+compliantNeed+' 筆合規查詢，目前僅剩 '+member.available+' 次可用額度，請減少問題數或先取消暫停中的任務。')
     }
-    if(action==='retry')requireTrue(task.state===TIME,'目前沒有逾時任務')
-    if(!start&&action!=='cancel'&&action!=='fail')requireTrue(task.balance==='held','原保留額度已失效')
-    if(start)key=code('T')
-    const trace=start?code('TR'):task.trace_id
-    const canonical=spec.sensitive?'涉及敏感資料的查詢（已隱藏）':intent==='forecast'?(area||'')+'明年房價會漲嗎？':intent==='complex'?'多段相依的比較問題':intent==='unsupported'?'超出示範範圍的問題':intent==='period'?'指定其他期間的房價指數':(area||'')+'近五年的房價指數怎麼變？'+(intent==='policy'?'期間有哪些政策？':'')
-    const question=start?canonical:task.question
-    const plan=start?member.plan:task.plan
-    const packet:Packet={task_id:key,trace_id:trace,action:start?'send':action==='resume'?'continue':action==='cancel'?'cancel':'retry',input:{area,intent,metric:METRIC,data_period:PERIOD},output:plan==='free'?'summary':'report'}
-    let state='',report:any=null
-    if(start){
-      await call('S1','get_preferences',{},'讀取會員偏好')
-      if(s1Meta){
-        log('LLM','S1',s1Meta.mode==='llm'?'S1 雲端 LLM 語意解析':s1Meta.mode==='local_nb'?'S1 本地小模型分類':'S1 雲端不可用，退回規則模式',{mode:s1Meta.mode,model:s1Meta.model,elapsed_ms:s1Meta.elapsed_ms,structured:s1Meta.structured??null,resolved:{area:spec.area,intent:spec.intent,sensitive:spec.sensitive},...(s1Meta.fallback_reason?{fallback_reason:s1Meta.fallback_reason}:{})})
-      }
-      const scan=await call('S2','check_sensitive_data',{sensitive:spec.sensitive},'檢查敏感資料')
-      if(scan.flagged){state='BLOCKED';report={message:'S2 標記敏感內容，後端已攔截。請改查區域統計。'}}
-      else{
-       const rights=await call('S3','get_entitlements',{},'讀取可用額度與權益')
-       requireTrue(rights.available>0,'可用額度不足，請先取消暫停中的任務或切換展示會員。')
-       log('ledger','後端','預留 1 次額度',{task_id:key,reserved:1})
-      }
-    }
-    // Reserve durably before calling the partner. If the process stops, recovery
-    // always checks the original task, and nonce replay cannot dispatch again.
-    const reserve=async(initial:string,details:any)=>{
-      const blocked=initial==='BLOCKED'
-      await commit([
-       ...(blocked?[]:[guard("EXISTS(SELECT 1 FROM members m JOIN plans p ON p.code=m.plan WHERE m.id=? AND m.plan=? AND m.status='active' AND p.quota>(SELECT count(*) FROM quota_ledger WHERE member_id=m.id AND status IN ('held','charged')))",mid,member.plan)]),
-       sql('INSERT INTO tasks(task_id,trace_id,member_id,nonce,question,state,area,kind,plan,report,created,changed,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)',key,trace,mid,input.nonce,question,initial,area,intent,plan,JSON.stringify(details),now,now),
-       sql('INSERT INTO quota_ledger(task_id,member_id,status,at) VALUES(?,?,?,?)',key,mid,blocked?'released':'held',now),...records
-      ])
-      records.length=0
-    }
-    if(start&&!state){
-     try{await reserve(TIME,{message:'先前查詢尚未取得回應，請先查原任務。'})}catch(e){
-      if(e instanceof LabError){
-       const repeat=await one('SELECT task_id FROM tasks WHERE nonce=? AND member_id=?',input.nonce,mid)
-       if(repeat)return run(db,{action:'view',member:mid,task:repeat.task_id},staffToken,partner)
-      }
-      throw e
+    const executeSpecs=isMulti?specs:[specs[0]]
+    for(let idx=0;idx<executeSpecs.length;idx++){
+     const spec=executeSpecs[idx]
+     const intent=start?spec.intent:task.kind
+     let area=start?spec.area:task.area
+     if(action==='resume'){
+       requireTrue(task.state===WAIT&&regions.includes(input.area),'請選擇一個有效的地區');area=input.area
      }
-    }
-    if(!state){
-     try{
-      if(action==='retry'){
-        const check={...packet,action:'get' as const}
-        const last=await partner.dispatch(check)
-        log('A2A','S3','先查原任務狀態',{request:check,response:last})
-        requireTrue(last.task_id===key&&last.trace_id===trace,'任務編號不符，重試已停止')
-        if(last.state==='TASK_STATE_WORKING') {
-          log('status','S3','原任務仍執行中，僅查詢狀態，不重送',{task_id:key,state:last.state})
-          await commit(records)
-          const pending=await run(db,{action:'view',member:mid,task:key},staffToken,partner)
-          return {...pending,message:'原任務仍在執行中，請稍後重查。'}
-        }
-        if(last.state!=='RETRY_ALLOWED') report=last
+     if(action==='retry')requireTrue(task.state===TIME,'目前沒有逾時任務')
+     if(!start&&action!=='cancel'&&action!=='fail')requireTrue(task.balance==='held','原保留額度已失效')
+     const subNonce=start?(idx===0?input.nonce:String(input.nonce).slice(0,58)+'-q'+(idx+1)):''
+     if(start)key=code('T')
+     const trace=start?code('TR'):task.trace_id
+     const canonical=spec.sensitive?'涉及敏感資料的查詢（已隱藏）':intent==='forecast'?(area||'')+'明年房價會漲嗎？':intent==='complex'?'多段相依的比較問題':intent==='unsupported'?'超出示範範圍的問題':intent==='period'?'指定其他期間的房價指數':(area||'')+'近五年的房價指數怎麼變？'+(intent==='policy'?'期間有哪些政策？':'')
+     const question=start?canonical:task.question
+     const plan=start?member.plan:task.plan
+     const packet:Packet={task_id:key,trace_id:trace,action:start?'send':action==='resume'?'continue':action==='cancel'?'cancel':'retry',input:{area,intent,metric:METRIC,data_period:PERIOD},output:plan==='free'?'summary':'report'}
+     let state='',report:any=null
+     if(start){
+       await call('S1','get_preferences',{},'讀取會員偏好')
+       if(isMulti)log('status','S1','一句多題拆解（第 '+(idx+1)+' / '+executeSpecs.length+' 筆）',{batch_index:idx+1,batch_total:executeSpecs.length,area,intent})
+       if(s1Meta){
+         log('LLM','S1',s1Meta.mode==='llm'?'S1 雲端 LLM 語意解析':s1Meta.mode==='local_nb'?'S1 本地小模型分類':'S1 雲端不可用，退回規則模式',{mode:s1Meta.mode,model:s1Meta.model,elapsed_ms:s1Meta.elapsed_ms,structured:s1Meta.structured??null,resolved:{area:spec.area,intent:spec.intent,sensitive:spec.sensitive},...(isMulti?{batch_index:idx+1,batch_total:executeSpecs.length}:{}),...(s1Meta.fallback_reason?{fallback_reason:s1Meta.fallback_reason}:{})})
+       }
+       const scan=await call('S2','check_sensitive_data',{sensitive:spec.sensitive},'檢查敏感資料')
+       if(scan.flagged){state='BLOCKED';report={message:'S2 標記敏感內容，後端已攔截。請改查區域統計。'}}
+       else{
+        const rights=await call('S3','get_entitlements',{},'讀取可用額度與權益')
+        requireTrue(rights.available>0,'可用額度不足，請先取消暫停中的任務或切換展示會員。')
+        log('ledger','後端','預留 1 次額度',{task_id:key,reserved:1})
+       }
+     }
+     // Reserve durably before calling the partner. If the process stops, recovery
+     // always checks the original task, and nonce replay cannot dispatch again.
+     const reserve=async(initial:string,details:any)=>{
+       const blocked=initial==='BLOCKED'
+       await commit([
+        ...(blocked?[]:[guard("EXISTS(SELECT 1 FROM members m JOIN plans p ON p.code=m.plan WHERE m.id=? AND m.plan=? AND m.status='active' AND p.quota>(SELECT count(*) FROM quota_ledger WHERE member_id=m.id AND status IN ('held','charged')))",mid,member.plan)]),
+        sql('INSERT INTO tasks(task_id,trace_id,member_id,nonce,question,state,area,kind,plan,report,created,changed,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)',key,trace,mid,subNonce,question,initial,area,intent,plan,JSON.stringify(details),now,now),
+        sql('INSERT INTO quota_ledger(task_id,member_id,status,at) VALUES(?,?,?,?)',key,mid,blocked?'released':'held',now),...records
+       ])
+       records.length=0
+     }
+     if(start&&!state){
+      try{await reserve(TIME,{message:'先前查詢尚未取得回應，請先查原任務。'})}catch(e){
+       if(e instanceof LabError){
+        const repeat=await one('SELECT task_id FROM tasks WHERE nonce=? AND member_id=?',subNonce,mid)
+        if(repeat)return run(db,{action:'view',member:mid,task:repeat.task_id},staffToken,partner)
+       }
+       throw e
       }
-      if(action==='fail'){
-        state='TASK_STATE_FAILED';report={message:'模擬第 11 組服務失敗，已釋放額度。'}
-        log('A2A','S3','模擬服務失敗',{task_id:key,trace_id:trace,state})
-      }else if(start&&input.timeout){
+     }
+     if(!state){
+      try{
+       if(action==='retry'){
+         const check={...packet,action:'get' as const}
+         const last=await partner.dispatch(check)
+         log('A2A','S3','先查原任務狀態',{request:check,response:last})
+         requireTrue(last.task_id===key&&last.trace_id===trace,'任務編號不符，重試已停止')
+         if(last.state==='TASK_STATE_WORKING') {
+           log('status','S3','原任務仍執行中，僅查詢狀態，不重送',{task_id:key,state:last.state})
+           await commit(records)
+           const pending=await run(db,{action:'view',member:mid,task:key},staffToken,partner)
+           return {...pending,message:'原任務仍在執行中，請稍後重查。'}
+         }
+         if(last.state!=='RETRY_ALLOWED') report=last
+       }
+       if(action==='fail'){
+         state='TASK_STATE_FAILED';report={message:'模擬第 11 組服務失敗，已釋放額度。'}
+         log('A2A','S3','模擬服務失敗',{task_id:key,trace_id:trace,state})
+       }else if(start&&input.timeout){
+         state=TIME
+         report={message:'模擬等待逾時。可查詢原任務再重試，或取消並釋放額度。'}
+         log('A2A','S3','模擬回應逾時，保留原任務',{request:packet,response:{state:TIME,simulated:true}})
+       }else{
+         if(!report){
+          log('A2A','S3',action==='cancel'?'取消原任務':action==='resume'?'沿用原編號補充地區':action==='retry'?'沿用原編號重試':'送出白名單欄位',{request:packet})
+          report=await partner.dispatch(packet)
+         }
+         requireTrue(report.task_id===key&&report.trace_id===trace,'回應識別碼不符，已停止處理')
+         state=report.state
+         requireTrue([WAIT,DONE,NO,CANCELED].includes(state),'不支援的任務狀態')
+         if(state!==DONE)log('A2A','第 11 組',state===WAIT?'退回追問地區':state===NO?'超出範圍，未派送下游':'確認取消',{response:report})
+         if(state===WAIT){
+          if(s1Meta?.followup_question)report={...report,followup_question:s1Meta.followup_question}
+          log('status','S1','儲存進度，等待會員補件',{state,missing:['area']})
+         }
+         if(state===DONE){
+          if(report.rechecks)log('status','第 11 組','Agent 5 退回缺漏來源，重查一次',{rechecks:1})
+          const verified=await call('S2','verify_citations',{claims:report.claims.map((c:any)=>c.source_id),sources:report.citations.filter((s:any)=>s.record_ref).map((s:any)=>s.source_id)},'逐句核對回傳來源')
+          if(verified?.matched)log('A2A','第 11 組','回傳報告及來源',{response:report})
+          if(!verified?.matched){state='TASK_STATE_FAILED';report={message:'引用不齊全，後端攔截並退回額度。'}}
+         }
+       }
+      }catch(e){
         state=TIME
-        report={message:'模擬等待逾時。可查詢原任務再重試，或取消並釋放額度。'}
-        log('A2A','S3','模擬回應逾時，保留原任務',{request:packet,response:{state:TIME,simulated:true}})
-      }else{
-        if(!report){
-         log('A2A','S3',action==='cancel'?'取消原任務':action==='resume'?'沿用原編號補充地區':action==='retry'?'沿用原編號重試':'送出白名單欄位',{request:packet})
-         report=await partner.dispatch(packet)
-        }
-        requireTrue(report.task_id===key&&report.trace_id===trace,'回應識別碼不符，已停止處理')
-        state=report.state
-        requireTrue([WAIT,DONE,NO,CANCELED].includes(state),'不支援的任務狀態')
-        if(state!==DONE)log('A2A','第 11 組',state===WAIT?'退回追問地區':state===NO?'超出範圍，未派送下游':'確認取消',{response:report})
-        if(state===WAIT){
-         if(s1Meta?.followup_question)report={...report,followup_question:s1Meta.followup_question}
-         log('status','S1','儲存進度，等待會員補件',{state,missing:['area']})
-        }
-        if(state===DONE){
-         if(report.rechecks)log('status','第 11 組','Agent 5 退回缺漏來源，重查一次',{rechecks:1})
-         const verified=await call('S2','verify_citations',{claims:report.claims.map((c:any)=>c.source_id),sources:report.citations.filter((s:any)=>s.record_ref).map((s:any)=>s.source_id)},'逐句核對回傳來源')
-         if(verified?.matched)log('A2A','第 11 組','回傳報告及來源',{response:report})
-         if(!verified?.matched){state='TASK_STATE_FAILED';report={message:'引用不齊全，後端攔截並退回額度。'}}
-        }
+        report={message:'未能確認第 11 組回應。已保留原任務，請查詢狀態後重試或取消。'}
+        log('status','S3','未確認回應，保留進度',{task_id:key,trace_id:trace,reason:e instanceof LabError?e.message:'PARTNER_UNAVAILABLE'})
       }
-     }catch(e){
-       state=TIME
-       report={message:'未能確認第 11 組回應。已保留原任務，請查詢狀態後重試或取消。'}
-       log('status','S3','未確認回應，保留進度',{task_id:key,trace_id:trace,reason:e instanceof LabError?e.message:'PARTNER_UNAVAILABLE'})
+     }
+     const balance=state===DONE?'charged':[WAIT,TIME].includes(state)?'held':'released'
+     log('ledger','後端',balance==='charged'?'結算 1 次，放行報告':balance==='held'?'保留額度，尚未扣額':state==='BLOCKED'?'未派工，未預留額度':'釋放預留額度',{status:balance,charged:balance==='charged'?1:0})
+     await call('S5','get_audit_events',{},'追蹤任務與額度',{task_id:key,state,balance,staged_events:records.length})
+     if(state!=='BLOCKED') {
+       const revision=start?1:task.revision
+       await commit([
+        guard("EXISTS(SELECT 1 FROM tasks t JOIN quota_ledger q ON q.task_id=t.task_id WHERE t.task_id=? AND t.member_id=? AND t.revision=? AND t.state IN (?,?) AND q.status='held')",key,mid,revision,WAIT,TIME),
+        sql('UPDATE tasks SET area=?,state=?,report=?,changed=?,revision=revision+1 WHERE task_id=?',area,state,JSON.stringify(report),Date.now(),key),
+        sql('UPDATE quota_ledger SET status=?,at=? WHERE task_id=? AND status=?',balance,Date.now(),key,'held'),...records
+       ])
+     }else await reserve('BLOCKED',report)
+     records.length=0
+     if(isMulti){
+       batchResults.push({task_id:key,trace_id:trace,area,kind:intent,state,balance,question})
+       member=await get()
      }
     }
-    const balance=state===DONE?'charged':[WAIT,TIME].includes(state)?'held':'released'
-    log('ledger','後端',balance==='charged'?'結算 1 次，放行報告':balance==='held'?'保留額度，尚未扣額':state==='BLOCKED'?'未派工，未預留額度':'釋放預留額度',{status:balance,charged:balance==='charged'?1:0})
-    await call('S5','get_audit_events',{},'追蹤任務與額度',{task_id:key,state,balance,staged_events:records.length})
-    if(state!=='BLOCKED') {
-      const revision=start?1:task.revision
-      await commit([
-       guard("EXISTS(SELECT 1 FROM tasks t JOIN quota_ledger q ON q.task_id=t.task_id WHERE t.task_id=? AND t.member_id=? AND t.revision=? AND t.state IN (?,?) AND q.status='held')",key,mid,revision,WAIT,TIME),
-       sql('UPDATE tasks SET area=?,state=?,report=?,changed=?,revision=revision+1 WHERE task_id=?',area,state,JSON.stringify(report),Date.now(),key),
-       sql('UPDATE quota_ledger SET status=?,at=? WHERE task_id=? AND status=?',balance,Date.now(),key,'held'),...records
-      ])
-    }else await reserve('BLOCKED',report)
+    if(isMulti&&batchResults.length>1){
+     const primaryTask=batchResults.find(b=>b.state===DONE)||batchResults.find(b=>b.state===WAIT||b.state===TIME)||batchResults[0]
+     key=primaryTask.task_id
+     const doneItems=batchResults.filter(b=>b.state===DONE)
+     const rejItems=batchResults.filter(b=>b.state===NO)
+     const waitItems=batchResults.filter(b=>b.state===WAIT||b.state===TIME)
+     const parts:string[]=[]
+     if(doneItems.length)parts.push(doneItems.length+' 筆完成（'+doneItems.map(x=>x.area||'未指定').join('、')+'）')
+     if(waitItems.length)parts.push(waitItems.length+' 筆待處理')
+     if(rejItems.length)parts.push(rejItems.length+' 筆超出範圍未扣額')
+     message='已拆解為 '+batchResults.length+' 筆子查詢：'+parts.join('，')+'；可從右側「最近任務」或「任務追蹤」切換查看全部報告'
+    }
    }
  }else if(action!=='view')throw new LabError('未知操作')
  member=await get()
@@ -229,5 +257,5 @@ export async function run(db:Connection,input:Input,staffToken='',partner:Partne
  const active=key?await taskByKey():null
  const history=active?await rows('SELECT * FROM events WHERE task_id=? AND member_id=? ORDER BY seq LIMIT 200',key,mid):[]
  const unpack=(r:any)=>({...r,payload:JSON.parse(r.payload)})
- return {member,people:isStaff?people:people.map(({id,alias,title})=>({id,alias,title})),tasks:tasks.map(({nonce,report,...t})=>t),active:active?{...active,nonce:undefined,report:JSON.parse(active.report)}:null,history:history.map(unpack),events:events.map(unpack),applications,isStaff,newToken,rules,regions,message,rpcLog}
+ return {member,people:isStaff?people:people.map(({id,alias,title})=>({id,alias,title})),tasks:tasks.map(({nonce,report,...t})=>t),active:active?{...active,nonce:undefined,report:JSON.parse(active.report)}:null,batch:batchResults,history:history.map(unpack),events:events.map(unpack),applications,isStaff,newToken,rules,regions,message,rpcLog}
 }
